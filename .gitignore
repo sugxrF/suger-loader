@@ -16,3 +16,6 @@ test/build/
 .vscode/
 CMakeFiles/
 CMakeCache.txt
+
+*.exe
+*.dll

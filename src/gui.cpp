@@ -12,6 +12,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,6 +32,7 @@ namespace
         hit_none = 0,
         hit_search,
         hit_refresh,
+        hit_filter,
         hit_list,
         hit_path,
         hit_browse,
@@ -39,7 +41,8 @@ namespace
         hit_wipe,
         hit_tls,
         hit_inject,
-        hit_elevate
+        hit_elevate,
+        hit_pin
     };
 
     struct log_line
@@ -68,9 +71,13 @@ namespace
         bool injecting = false;
         bool admin = false;
         bool follow = true;
+        bool windowed_only = true;
         int dpi = 96;
         std::vector<log_line> log;
         std::thread worker;
+        std::wstring inject_name; // process the running injection was aimed at
+        // process name (lowercased) -> dll path, remembered between sessions
+        std::map<std::wstring, std::wstring> bindings;
     };
 
     state g;
@@ -88,6 +95,7 @@ namespace
         RECT header{};
         RECT search{};
         RECT refresh{};
+        RECT filter{};
         RECT list{};
         RECT path{};
         RECT browse{};
@@ -96,6 +104,7 @@ namespace
         RECT tls{};
         RECT inject{};
         RECT elevate{};
+        RECT pin{};
         RECT log{};
         RECT footer{};
         RECT right{};
@@ -225,7 +234,8 @@ namespace
         const int top = header_h + S(16);
         const int left_w = (std::max)(S(300), width - pad * 2 - right_w - S(18));
 
-        L.search = rect(pad, top + S(20), left_w - S(76), input_h);
+        L.search = rect(pad, top + S(20), left_w - S(76) - S(8) - S(92), input_h);
+        L.filter = rect(pad + left_w - S(76) - S(8) - S(92) + S(8), top + S(20), S(92), input_h);
         L.refresh = rect(pad + left_w - S(68), top + S(20), S(68), input_h);
 
         L.log = rect(pad, height - footer_h - S(14) - log_h, width - pad * 2, log_h);
@@ -242,6 +252,9 @@ namespace
         L.seg = rect(rx, L.path.bottom + S(22), right_w, input_h);
         L.wipe = rect(rx, L.seg.bottom + S(16), right_w, S(22));
         L.tls = rect(rx, L.wipe.bottom + S(8), right_w, S(22));
+
+        // Sits beside the TARGET caption, right-aligned with the panel.
+        L.pin = rect(rx + right_w - S(84), L.tls.bottom + S(18) + S(44) + S(15), S(84), S(20));
 
         L.inject = rect(width - pad - S(150), height - footer_h + (footer_h - S(38)) / 2, S(150),
                         S(38));
@@ -260,10 +273,14 @@ namespace
             return hit_inject;
         if (!g.admin && inside(L.elevate))
             return hit_elevate;
+        if (inside(L.pin))
+            return hit_pin;
         if (inside(L.search))
             return hit_search;
         if (inside(L.refresh))
             return hit_refresh;
+        if (inside(L.filter))
+            return hit_filter;
         if (inside(L.browse))
             return hit_browse;
         if (inside(L.path))
@@ -299,6 +316,8 @@ namespace
         for (size_t i = 0; i < g.all.size(); ++i)
         {
             const process_row& row = g.all[i];
+            if (g.windowed_only && !row.has_window)
+                continue;
             if (query.empty())
             {
                 g.view.push_back(static_cast<int>(i));
@@ -328,6 +347,76 @@ namespace
         wchar_t buffer[16]{};
         swprintf_s(buffer, L"%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
         return buffer;
+    }
+
+    // ------------------------------------------------------------- bindings
+
+    std::wstring bindings_file()
+    {
+        wchar_t appdata[MAX_PATH * 2]{};
+        if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH * 2))
+            return path::join(path::exe_dir(), L"templates.ini");
+
+        const std::wstring dir = path::join(appdata, L"suger-loader");
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return path::join(dir, L"templates.ini");
+    }
+
+    void load_bindings()
+    {
+        g.bindings.clear();
+        const std::wstring file = bindings_file();
+
+        std::vector<wchar_t> buffer(32768);
+        const DWORD used = GetPrivateProfileSectionW(L"bindings", buffer.data(),
+                                                     static_cast<DWORD>(buffer.size()), file.c_str());
+        if (!used)
+            return;
+
+        for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1)
+        {
+            const std::wstring entry = p;
+            const size_t eq = entry.find(L'=');
+            if (eq == std::wstring::npos || eq == 0)
+                continue;
+            g.bindings[lower_w(entry.substr(0, eq))] = entry.substr(eq + 1);
+        }
+    }
+
+    const std::wstring* binding_for(const std::wstring& process_name)
+    {
+        auto it = g.bindings.find(lower_w(process_name));
+        return it == g.bindings.end() ? nullptr : &it->second;
+    }
+
+    // Paths arrive relative from argv and absolute from the store; compare the
+    // resolved forms so "payload.dll" and its full path read as the same module.
+    bool same_module(const std::wstring& a, const std::wstring& b)
+    {
+        if (a.empty() || b.empty())
+            return false;
+        return _wcsicmp(path::absolute(a).c_str(), path::absolute(b).c_str()) == 0;
+    }
+
+    void write_binding(const std::wstring& process_name, const std::wstring& dll)
+    {
+        if (process_name.empty())
+            return;
+
+        // Store an absolute path: the binding has to resolve from any working
+        // directory on the next launch, not just the one it was recorded in.
+        const std::wstring value = dll.empty() ? std::wstring() : path::absolute(dll);
+
+        const std::wstring file = bindings_file();
+        if (value.empty())
+        {
+            g.bindings.erase(lower_w(process_name));
+            WritePrivateProfileStringW(L"bindings", process_name.c_str(), nullptr, file.c_str());
+            return;
+        }
+
+        g.bindings[lower_w(process_name)] = value;
+        WritePrivateProfileStringW(L"bindings", process_name.c_str(), value.c_str(), file.c_str());
     }
 
     void append_log(log_level level, const std::wstring& text, bool post = false)
@@ -478,6 +567,7 @@ namespace
                                         std::to_wstring(opt.pid) + L")");
         g.injecting = true;
         g.follow = true;
+        g.inject_name = g.all[idx].name;
 
         HWND hwnd = g.hwnd;
         g.worker = std::thread([hwnd, opt]
@@ -561,6 +651,16 @@ namespace
                 refresh_hover ? theme::text : theme::text_dim,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
+        // On-screen filter: accent border and text when it is holding.
+        const bool filter_hover = g.hover == hit_filter;
+        box(dc, L.filter,
+            g.windowed_only ? theme::accent_soft
+                            : (filter_hover ? theme::surface_hover : theme::surface),
+            g.windowed_only ? theme::accent_deep : theme::line, S(6));
+        text_at(dc, f_small, g.windowed_only ? L"WINDOWED" : L"ALL", L.filter,
+                g.windowed_only ? theme::text : (filter_hover ? theme::text : theme::text_dim),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
         box(dc, L.list, theme::surface, theme::line, S(6));
 
         RECT inner = L.list;
@@ -584,8 +684,10 @@ namespace
         if (g.view.empty())
         {
             RECT empty = inner;
-            text_at(dc, f_body, L"no matching process", empty, theme::text_faint,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            text_at(dc, f_body,
+                    g.windowed_only ? L"no windowed process matches - switch to ALL"
+                                    : L"no matching process",
+                    empty, theme::text_faint, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             return;
         }
 
@@ -626,6 +728,16 @@ namespace
                 tag.left = tag.right - S(34);
                 text_at(dc, f_small, L"x86", tag, theme::warn,
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            // A bound process carries a dot: one click loads its payload.
+            if (binding_for(row.name))
+            {
+                const int dot = S(5);
+                const int cy = (item.top + item.bottom) / 2;
+                fill(dc, RECT{item.right - S(100), cy - dot / 2, item.right - S(100) + dot,
+                              cy - dot / 2 + dot},
+                     selected ? theme::accent : theme::accent_deep);
             }
 
             RECT pid_rect = item;
@@ -773,36 +885,66 @@ namespace
         }
 
         // Target readout: the one fact worth double-checking before INJECT.
-        const int target_y = info_rect.top + S(64);
+        const int target_y = info_rect.top + S(44);
         caption(dc, L"TARGET", L.right.left, target_y);
 
         const int idx = selected_index();
-        RECT target = L.right;
-        target.top = target_y + S(20);
-        target.bottom = target.top + S(40);
 
         if (idx < 0)
         {
-            text_at(dc, f_body, L"nothing selected", target, theme::text_faint,
+            RECT empty = L.right;
+            empty.top = target_y + S(18);
+            empty.bottom = empty.top + S(18);
+            text_at(dc, f_body, L"nothing selected", empty, theme::text_faint,
                     DT_LEFT | DT_SINGLELINE);
         }
         else
         {
             const process_row& row = g.all[idx];
-            RECT name_rect = target;
-            name_rect.bottom = target.top + S(18);
+
+            RECT name_rect = L.right;
+            name_rect.top = target_y + S(18);
+            name_rect.bottom = name_rect.top + S(18);
             text_at(dc, f_body, row.name, name_rect, theme::text,
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-            RECT meta_rect = target;
-            meta_rect.top = name_rect.bottom + S(4);
+            RECT meta_rect = L.right;
+            meta_rect.top = name_rect.bottom;
             meta_rect.bottom = meta_rect.top + S(16);
-
-            std::wstring meta = L"pid " + std::to_wstring(row.pid) + L"  \u00B7  " +
-                                (row.x64 ? L"x64" : L"x86  \u00B7  x64 payload will fail");
+            const std::wstring meta = L"pid " + std::to_wstring(row.pid) + L"  \u00B7  " +
+                                      (row.x64 ? L"x64" : L"x86  \u00B7  x64 needs a 64-bit host");
             text_at(dc, f_small, meta, meta_rect, row.x64 ? theme::text_dim : theme::warn,
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            // The pinned payload, or an invitation to pin one.
+            RECT bound_rect = L.right;
+            bound_rect.top = meta_rect.bottom;
+            bound_rect.bottom = bound_rect.top + S(16);
+            bound_rect.right = L.pin.left - S(8);
+
+            const std::wstring* bound = binding_for(row.name);
+            const bool pinned = bound && !bound->empty();
+            text_at(dc, f_small,
+                    pinned ? path::file_name(*bound) : std::wstring(L"no template"),
+                    bound_rect, pinned ? theme::text : theme::text_faint,
+                    DT_LEFT | DT_SINGLELINE | DT_PATH_ELLIPSIS);
         }
+
+        // PIN: write or clear the process -> payload binding for this target.
+        bool pinned_now = false;
+        if (idx >= 0)
+        {
+            const std::wstring* bound = binding_for(g.all[idx].name);
+            pinned_now = bound && !bound->empty() && same_module(*bound, g.dll) && !g.dll.empty();
+        }
+
+        const bool pin_hover = g.hover == hit_pin;
+        box(dc, L.pin,
+            pinned_now ? theme::accent_soft : (pin_hover ? theme::surface_hover : theme::surface),
+            pinned_now ? theme::accent_deep : theme::line, S(4));
+        text_at(dc, f_small, pinned_now ? L"UNPIN" : L"PIN", L.pin,
+                pinned_now ? theme::text : (pin_hover ? theme::text : theme::text_dim),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     void paint_log(HDC dc, const layout& L)
@@ -1048,8 +1190,8 @@ namespace
             apply_frame(hwnd);
 
             refresh_processes(false);
-            append_log(log_level::info, g.admin ? L"running elevated"
-                                                : L"running unelevated - use ELEVATE for games");
+            if (g.admin)
+                append_log(log_level::ok, L"elevated - administrator token, protected targets allowed");
             return 0;
         }
 
@@ -1144,6 +1286,14 @@ namespace
             case hit_search: g.focus = 1; break;
             case hit_path: g.focus = 2; break;
             case hit_refresh: g.focus = 0; refresh_processes(true); break;
+            case hit_filter:
+                g.focus = 0;
+                g.windowed_only = !g.windowed_only;
+                rebuild_view();
+                append_log(log_level::info,
+                           g.windowed_only ? L"showing processes with a window on screen"
+                                           : L"showing every process");
+                break;
             case hit_browse: g.focus = 0; browse_payload(hwnd); break;
             case hit_mode_manual:
                 g.mode_manual = true;
@@ -1156,6 +1306,33 @@ namespace
             case hit_wipe: g.wipe_headers = !g.wipe_headers; g.focus = 0; break;
             case hit_tls: g.run_tls = !g.run_tls; g.focus = 0; break;
             case hit_inject: g.focus = 0; start_injection(); break;
+            case hit_pin:
+            {
+                g.focus = 0;
+                const int idx = selected_index();
+                if (idx < 0)
+                {
+                    append_log(log_level::warn, L"select a process before pinning a payload");
+                    break;
+                }
+                const process_row& row = g.all[idx];
+                if (const std::wstring* bound = binding_for(row.name); bound && same_module(*bound, g.dll))
+                {
+                    write_binding(row.name, L"");
+                    append_log(log_level::info, L"template cleared for " + row.name);
+                }
+                else if (g.dll.empty())
+                {
+                    append_log(log_level::warn, L"choose a payload before pinning it");
+                }
+                else
+                {
+                    write_binding(row.name, g.dll);
+                    append_log(log_level::ok,
+                               L"template saved: " + row.name + L" -> " + path::file_name(g.dll));
+                }
+                break;
+            }
             case hit_elevate:
                 g.focus = 0;
                 if (engine::relaunch_admin())
@@ -1175,6 +1352,16 @@ namespace
                     if (!row.x64)
                         append_log(log_level::warn,
                                    row.name + L" is a 32-bit process - x64 payloads will fail");
+
+                    // A binding turns selection into a one-click inject.
+                    if (const std::wstring* bound = binding_for(row.name);
+                        bound && !same_module(*bound, g.dll))
+                    {
+                        set_payload(*bound, false);
+                        append_log(log_level::info,
+                                   L"template loaded for " + row.name + L": " +
+                                       path::file_name(*bound));
+                    }
                 }
                 break;
             }
@@ -1188,6 +1375,39 @@ namespace
         case WM_LBUTTONUP:
             g.pressed = hit_none;
             return 0;
+
+        case WM_LBUTTONDBLCLK:
+        {
+            // Double click on a row with a template is the whole flow in one
+            // gesture: select, load the bound payload, inject.
+            POINT p{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            const layout L = compute_layout(hwnd);
+            if (hit_test(L, p) != hit_list)
+                break;
+
+            const int row_h = S(34);
+            const int index = g.list_scroll + (p.y - L.list.top - 1) / row_h;
+            if (index < 0 || index >= static_cast<int>(g.view.size()))
+                break;
+
+            const process_row& row = g.all[g.view[index]];
+            g.sel_pid = row.pid;
+
+            const std::wstring* bound = binding_for(row.name);
+            if (!bound)
+            {
+                append_log(log_level::info,
+                           L"no template for " + row.name + L" - pick a payload and press PIN");
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            set_payload(*bound, false);
+            append_log(log_level::info, L"template: " + row.name + L" -> " + path::file_name(*bound));
+            start_injection();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
 
         case WM_MOUSEWHEEL:
         {
@@ -1320,6 +1540,21 @@ namespace
             append_log(ok ? log_level::ok : log_level::err,
                        ok ? L"done - module is running in the target"
                           : L"injection failed, see the log above");
+
+            // A successful run teaches the loader the pair, so the next click
+            // on this process is a single gesture.
+            if (ok && !g.inject_name.empty() && !g.dll.empty())
+            {
+                if (const std::wstring* bound = binding_for(g.inject_name);
+                    !bound || !same_module(*bound, g.dll))
+                {
+                    write_binding(g.inject_name, g.dll);
+                    append_log(log_level::info,
+                               L"template saved: " + g.inject_name + L" -> " +
+                                   path::file_name(g.dll));
+                }
+            }
+
             if (g.worker.joinable())
                 g.worker.join();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1356,10 +1591,11 @@ int run(HINSTANCE inst, int show, const std::wstring& preset_dll)
 {
     g.dpi = GetDpiForSystem();
     build_fonts();
+    load_bindings();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof wc;
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = handle_message;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

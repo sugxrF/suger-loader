@@ -15,6 +15,9 @@ add_executable(suger-loader WIN32
 
 target_compile_definitions(suger-loader PRIVATE UNICODE _UNICODE NDEBUG)
 target_compile_options(suger-loader PRIVATE /O2 /MT /EHsc /utf-8 /W4)
+target_link_options(suger-loader PRIVATE
+    "/MANIFEST:EMBED"
+    "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/app.manifest")
 target_link_libraries(suger-loader PRIVATE dwmapi comdlg32 shell32 gdi32 user32)
 
 set_target_properties(suger-loader PROPERTIES

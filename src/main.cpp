@@ -148,7 +148,7 @@ namespace
         return ok ? 0 : 1;
     }
 
-    void print_row(DWORD pid, bool x64, const std::wstring& name)
+    void print_row(DWORD pid, bool x64, bool windowed, const std::wstring& name)
     {
         std::wstring pid_text = std::to_wstring(pid);
         while (pid_text.size() < 6)
@@ -158,7 +158,8 @@ namespace
         if (name_text.size() < 28)
             name_text.append(28 - name_text.size(), L' ');
 
-        line(L"%ls  %ls  %ls", pid_text.c_str(), x64 ? L"x64" : L"x86", name_text.c_str());
+        line(L"%ls  %ls  %-6ls  %ls", pid_text.c_str(), x64 ? L"x64" : L"x86",
+             windowed ? L"window" : L"-", name_text.c_str());
     }
 }
 
@@ -250,9 +251,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         }
         else
         {
-            print_row(0, true, L"arch  name");
+            print_row(0, true, false, L"arch  name");
             for (const auto& row : rows)
-                print_row(row.pid, row.x64, row.name);
+                print_row(row.pid, row.x64, row.has_window, row.name);
         }
     }
     else if (action == mode::check)

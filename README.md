@@ -11,7 +11,14 @@ PEB list, headers erased after initialisation) and classic remote
 
 ## What it does
 
-- Lists every process with pid and architecture; filters as you type.
+- Lists processes with pid and architecture, filtered to the ones with a
+  **visible window** by default — the apps you can actually see. One toggle
+  flips to the full process table.
+- **Templates**: a successful injection remembers the process → payload pair.
+  Next time, one click on the process fills the payload in, and a double click
+  on the row injects it. Bindings live in
+  `%APPDATA%\suger-loader\templates.ini` and survive restarts. Press **PIN** to
+  bind a payload before the first injection, **UNPIN** to forget it.
 - Manual map: allocate at the preferred base, apply relocations, resolve the
   import table against the target's *own* module list, write, protect, run TLS
   callbacks, run `DllMain`, then zero the header page.
@@ -20,20 +27,27 @@ PEB list, headers erased after initialisation) and classic remote
 - Optional TLS dispatch and header wiping, on by default.
 - Loader-side API surface is resolved by FNV-1a hashes over the PEB and export
   tables; `OpenProcess`/`NtWriteVirtualMemory` never appear in the loader's IAT.
-- Dark title bar, per-monitor DPI, drag & drop a DLL onto the window.
+- **Always elevated**: the binary carries a `requireAdministrator` manifest, so
+  it starts with the token level a game client demands. Dark title bar,
+  per-monitor DPI, drag & drop a DLL onto the window.
 
 ## Build
 
 ```
-build.bat
+build.bat            -> bin\suger-loader.exe       (elevation manifest embedded)
+build.bat plain      -> bin\suger-loader-plain.exe (no manifest, for automation)
 ```
 
-Needs Visual Studio (VS 2022+) with the C++ workload. Output: `bin\suger-loader.exe`.
-CMake works too:
+Needs Visual Studio (VS 2022+) with the C++ workload. CMake works too and
+produces the elevated build:
 
 ```
 cmake -B build -A x64 && cmake --build build --config Release
 ```
+
+The plain build exists because a `requireAdministrator` binary cannot be
+launched from a low-integrity parent without a UAC prompt — handy for scripts
+that already run elevated, and for tests.
 
 ## Use
 
@@ -48,23 +62,27 @@ suger-loader.exe --inject <pid> <dll>     inject without the window
 Switches: `--lib` (remote `LoadLibraryW`), `--no-wipe` (keep PE headers),
 `--no-tls` (skip TLS callbacks).
 
-The window needs equal or higher integrity than the target. Press **ELEVATE**
-if the target runs as administrator. Injecting into protected processes
-(anticheat, AV, PPL services) will fail at `OpenProcess` regardless.
+The window needs equal or higher integrity than the target — it starts elevated,
+so that is handled. Injecting into protected processes (anticheat, AV, PPL
+services) will still fail at `OpenProcess`.
 
 ## Verified
 
 Against a test payload that writes one line per stage from inside the host
-(`test/payload.cpp`):
+(`test/payload.cpp`) and a throwaway windowed host (`test/host.cpp`):
 
 | check | result |
 | --- | --- |
 | TLS callback runs in the target | marker line `tls host=<pid>` |
 | `DllMain` runs in the target | marker line `dllmain host=<pid>` |
 | `DllMain` return value reported | `TRUE` |
-| Headers erased after init | first 64 bytes at the mapped base read back as zeros |
+| Headers erased after init | first bytes at the mapped base read back as zeros |
 | System DLL as payload | `version.dll` mapped, 22 import modules / 79 imports |
 | Remote `LoadLibraryW` mode | module base returned, payload initialised |
+| Elevation manifest | unelevated `CreateProcess` returns `ERROR_ELEVATION_REQUIRED` (740) |
+| Windowed filter | windowed host listed, console-only and service processes hidden |
+| Template saved after injection | `%APPDATA%\suger-loader\templates.ini` gains the pair |
+| Template reload | second run, no payload argument, double click → payload runs |
 | GUI end to end | filter → select → INJECT → marker from the selected pid |
 
 ## How the load works
@@ -90,17 +108,21 @@ Against a test payload that writes one line per stage from inside the host
 - Manual mapping is user-mode. Kernel-mode anticheats (EAC, BattlEye, Vanguard)
   and PPL-protected processes are out of scope — this is a loader, not a bypass.
 - `LoadLibraryW` mode leaves the module registered in the target.
+- The windowed filter counts visible, titled, non-cloaked top-level windows;
+  a process that only owns a tray icon or a child window is not "windowed".
 
 ## Layout
 
 ```
-src/common.h    hashing, api table, path helpers
-src/resolve.cpp PEB walk + export parsing
-src/remote.cpp  cross-process primitives, remote calls, module loading
-src/mapper.cpp  the manual mapper
-src/inject.cpp  orchestration, process enumeration, elevation
-src/gui.cpp     custom-drawn window (no widget library)
-src/main.cpp    entry point and headless switches
+src/common.h      hashing, api table, path helpers
+src/resolve.cpp   PEB walk + export parsing
+src/remote.cpp    cross-process primitives, remote calls, module loading
+src/mapper.cpp    the manual mapper
+src/inject.cpp    orchestration, process enumeration, window detection, elevation
+src/gui.cpp       custom-drawn window, templates, input
+src/main.cpp      entry point and headless switches
+src/app.manifest  DPI, supported OS, long path (elevation comes from the linker)
+test/             marker payload and throwaway windowed host
 ```
 
 ## License

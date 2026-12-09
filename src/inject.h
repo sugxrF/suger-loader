@@ -26,6 +26,7 @@ struct process_row
     DWORD pid = 0;
     std::wstring name;
     bool x64 = true;
+    bool has_window = false; // owns a visible, non-cloaked top-level window
 };
 
 namespace engine

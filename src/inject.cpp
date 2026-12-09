@@ -6,10 +6,38 @@
 #include "resolve.h"
 
 #include <algorithm>
+#include <dwmapi.h>
+
+#pragma comment(lib, "dwmapi.lib")
 
 namespace
 {
     using p_is_wow64_process2 = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+
+    // A process counts as "on screen" when it owns a visible top-level window
+    // that is not a tool window and not a cloaked UWP ghost frame.
+    BOOL CALLBACK collect_windowed_pid(HWND hwnd, LPARAM param)
+    {
+        auto* pids = reinterpret_cast<std::vector<DWORD>*>(param);
+
+        if (!IsWindowVisible(hwnd))
+            return TRUE;
+        if (GetWindowTextLengthW(hwnd) == 0)
+            return TRUE;
+        if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
+            return TRUE;
+
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) &&
+            cloaked != 0)
+            return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid)
+            pids->push_back(pid);
+        return TRUE;
+    }
 
     p_is_wow64_process2 wow64_api()
     {
@@ -334,6 +362,17 @@ bool enumerate(std::vector<process_row>& out)
         } while (a.process_next(snap, &entry));
     }
     a.close_handle(snap);
+
+    // Mark the processes that actually own something on screen. Cloaked
+    // windows are the hidden UWP frames; counting them would put app ghosts
+    // in a list that claims to show what the user can see.
+    std::vector<DWORD> on_screen;
+    EnumWindows(&collect_windowed_pid, reinterpret_cast<LPARAM>(&on_screen));
+    std::sort(on_screen.begin(), on_screen.end());
+    on_screen.erase(std::unique(on_screen.begin(), on_screen.end()), on_screen.end());
+
+    for (process_row& row : out)
+        row.has_window = std::binary_search(on_screen.begin(), on_screen.end(), row.pid);
 
     std::sort(out.begin(), out.end(), [](const process_row& l, const process_row& r)
               {
