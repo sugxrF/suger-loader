@@ -1,4 +1,4 @@
-# suger-loader
+# UNDETECTED INJECTOR - suger-loader
 
 Universal x64 DLL injector. Any x64 DLL into any x64 process, from one dark
 window — or from the command line when you want a script to do it.
